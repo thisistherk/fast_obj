@@ -186,6 +186,7 @@ void                            fast_obj_destroy(fastObjMesh* mesh);
 
 #ifdef FAST_OBJ_IMPLEMENTATION
 
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -209,8 +210,38 @@ void                            fast_obj_destroy(fastObjMesh* mesh);
 /* Size of buffer to read into */
 #define BUFFER_SIZE             65536
 
+/* Sentinel padding bytes after buffer end for safe 4-byte SWAR reads */
+#define BUFFER_PAD              8
+
 /* Max supported power when parsing float */
 #define MAX_POWER               20
+
+/* Portable unsigned accumulator type for fast-path decimal mantissa parsing */
+#if defined(ULONG_MAX) && (ULONG_MAX > 0xffffffffUL)
+typedef unsigned long           fastObjMantissa;
+#define FAST_OBJ_MANT_MAX_DIGITS 18u
+#elif defined(_MSC_VER)
+typedef unsigned __int64        fastObjMantissa;
+#define FAST_OBJ_MANT_MAX_DIGITS 18u
+#elif (defined(__STDC_VERSION__) && __STDC_VERSION__ >= 199901L) || (defined(__cplusplus) && __cplusplus >= 201103L)
+typedef unsigned long long      fastObjMantissa;
+#define FAST_OBJ_MANT_MAX_DIGITS 18u
+#else
+typedef unsigned long           fastObjMantissa;
+#define FAST_OBJ_MANT_MAX_DIGITS 9u
+#endif
+
+/* Guard 4-byte SWAR fractional digit folding to little-endian 32-bit int hosts */
+#ifndef FAST_OBJ_SWAR_4DIGITS
+#if defined(UINT_MAX) && (UINT_MAX == 0xffffffffu) && ( \
+    (defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)) || \
+    defined(_WIN32) || defined(__x86_64__) || defined(__i386__) || defined(__aarch64__) || \
+    defined(_M_IX86) || defined(_M_X64) || defined(_M_ARM64))
+#define FAST_OBJ_SWAR_4DIGITS   1
+#else
+#define FAST_OBJ_SWAR_4DIGITS   0
+#endif
+#endif
 
 typedef struct
 {
@@ -241,11 +272,19 @@ double POWER_10_POS[MAX_POWER] =
 };
 
 static const
-double POWER_10_NEG[MAX_POWER] =
+double POWER_10_NEG_SIGNED[2][MAX_POWER] =
 {
-    1.0e0,   1.0e-1,  1.0e-2,  1.0e-3,  1.0e-4,  1.0e-5,  1.0e-6,  1.0e-7,  1.0e-8,  1.0e-9,
-    1.0e-10, 1.0e-11, 1.0e-12, 1.0e-13, 1.0e-14, 1.0e-15, 1.0e-16, 1.0e-17, 1.0e-18, 1.0e-19,
+    {
+        1.0e0,   1.0e-1,  1.0e-2,  1.0e-3,  1.0e-4,  1.0e-5,  1.0e-6,  1.0e-7,  1.0e-8,  1.0e-9,
+        1.0e-10, 1.0e-11, 1.0e-12, 1.0e-13, 1.0e-14, 1.0e-15, 1.0e-16, 1.0e-17, 1.0e-18, 1.0e-19
+    },
+    {
+        -1.0e0,   -1.0e-1,  -1.0e-2,  -1.0e-3,  -1.0e-4,  -1.0e-5,  -1.0e-6,  -1.0e-7,  -1.0e-8,  -1.0e-9,
+        -1.0e-10, -1.0e-11, -1.0e-12, -1.0e-13, -1.0e-14, -1.0e-15, -1.0e-16, -1.0e-17, -1.0e-18, -1.0e-19
+    }
 };
+
+#define POWER_10_NEG            POWER_10_NEG_SIGNED[0]
 
 
 static void* memory_realloc(void* ptr, size_t bytes)
@@ -586,51 +625,97 @@ const char* parse_int(const char* ptr, int* val)
 static
 const char* parse_float(const char* ptr, float* val)
 {
-    double        sign;
-    double        num;
-    double        fra;
-    double        div;
-    unsigned int  eval;
-    const double* powers;
+    int             neg;
+    double          num;
+    fastObjMantissa mant;
+    const char*     start;
+    const char*     frac_start;
+    size_t          int_digits;
+    size_t          frac_digits;
+    unsigned int    eval;
+    const double*   powers;
+    unsigned int    d;
 
 
-    ptr = skip_whitespace(ptr);
+    if (*ptr == ' ')
+        ptr++;
+    if (is_whitespace(*ptr))
+        ptr = skip_whitespace(ptr);
 
-    switch (*ptr)
+    neg = (*ptr == '-');
+    ptr += neg | (*ptr == '+');
+
+    start = ptr;
+    mant = 0;
+    while ((d = (unsigned int)(unsigned char)(*ptr - '0')) < 10u)
     {
-    case '+':
-        sign = 1.0;
+        mant = mant * 10 + d;
         ptr++;
-        break;
-
-    case '-':
-        sign = -1.0;
-        ptr++;
-        break;
-
-    default:
-        sign = 1.0;
-        break;
     }
+    int_digits = (size_t)(ptr - start);
 
-
-    num = 0.0;
-    while (is_digit(*ptr))
-        num = 10.0 * num + (double)(*ptr++ - '0');
-
+    frac_digits = 0;
     if (*ptr == '.')
-        ptr++;
-
-    fra = 0.0;
-    div = 1.0;
-
-    while (is_digit(*ptr))
     {
-        fra  = 10.0 * fra + (double)(*ptr++ - '0');
-        div *= 10.0;
+        ptr++;
+        frac_start = ptr;
+
+#if FAST_OBJ_SWAR_4DIGITS
+        for (;;)
+        {
+            unsigned int w4;
+            memcpy(&w4, ptr, 4);
+            if ((((w4 + 0x46464646u) | (w4 - 0x30303030u)) & 0x80808080u) != 0u)
+                break;
+
+            w4 -= 0x30303030u;
+            w4 = (w4 * 10u + (w4 >> 8)) & 0x00ff00ffu;
+            w4 = (w4 * 100u + (w4 >> 16)) & 0x0000ffffu;
+            mant = mant * 10000 + w4;
+            ptr += 4;
+        }
+#endif
+
+        while ((d = (unsigned int)(unsigned char)(*ptr - '0')) < 10u)
+        {
+            mant = mant * 10 + d;
+            ptr++;
+        }
+        frac_digits = (size_t)(ptr - frac_start);
     }
 
-    num += fra / div;
+    if (int_digits <= FAST_OBJ_MANT_MAX_DIGITS && frac_digits <= FAST_OBJ_MANT_MAX_DIGITS - int_digits)
+    {
+        num = (double)mant * POWER_10_NEG_SIGNED[neg][frac_digits];
+    }
+    else
+    {
+        const char* q = start;
+        double      fra = 0.0;
+        double      div = 1.0;
+
+        num = 0.0;
+        while ((d = (unsigned int)(unsigned char)(*q - '0')) < 10u)
+        {
+            num = 10.0 * num + (double)d;
+            q++;
+        }
+
+        if (*q == '.')
+        {
+            q++;
+            while ((d = (unsigned int)(unsigned char)(*q - '0')) < 10u)
+            {
+                fra = 10.0 * fra + (double)d;
+                div *= 10.0;
+                q++;
+            }
+            num += fra / div;
+        }
+
+        num = neg ? -num : num;
+        ptr = q;
+    }
 
     if (is_exponent(*ptr))
     {
@@ -654,13 +739,16 @@ const char* parse_float(const char* ptr, float* val)
         }
 
         eval = 0;
-        while (is_digit(*ptr))
-            eval = 10 * eval + (*ptr++ - '0');
+        while ((d = (unsigned int)(unsigned char)(*ptr - '0')) < 10u)
+        {
+            eval = 10u * eval + d;
+            ptr++;
+        }
 
         num *= (eval >= MAX_POWER) ? 0.0 : powers[eval];
     }
 
-    *val = (float)(sign * num);
+    *val = (float)num;
 
     return ptr;
 }
@@ -1056,12 +1144,12 @@ int read_mtllib(fastObjData* data, void* file, const fastObjCallbacks* callbacks
     /* Read entire file */
     n = callbacks->file_size(file, user_data);
 
-    contents = (char*)(memory_realloc(0, n + 1));
+    contents = (char*)(memory_realloc(0, n + 1 + BUFFER_PAD));
     if (!contents)
         return 0;
 
     l = callbacks->file_read(file, contents, n, user_data);
-    contents[l] = '\n';
+    memset(contents + l, '\n', 1 + BUFFER_PAD);
 
     mtl = mtl_default();
 
@@ -1527,7 +1615,7 @@ fastObjMesh* fast_obj_read_with_callbacks(const char* path, const fastObjCallbac
 
 
     /* Create buffer for reading file */
-    buffer = (char*)(memory_realloc(0, 2 * BUFFER_SIZE * sizeof(char)));
+    buffer = (char*)(memory_realloc(0, (2 * BUFFER_SIZE + BUFFER_PAD) * sizeof(char)));
     if (!buffer)
         return 0;
 
@@ -1568,6 +1656,8 @@ fastObjMesh* fast_obj_read_with_callbacks(const char* path, const fastObjCallbac
 
         last++;
 
+        /* Pad past end of chunk with newlines for safe SWAR lookahead */
+        memset(end, '\n', BUFFER_PAD);
 
         /* Process buffer */
         parse_buffer(&data, buffer, last, callbacks, user_data);
